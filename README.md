@@ -2,14 +2,14 @@
 
 AgentFuzz generates adversarial prompts for an `agent.md` instruction file. It
 can export a reproducible test corpus without network access, or run the prompts
-against an OpenAI-compatible chat-completions API and ask the same model to
-evaluate whether each response followed the file's instructions.
+using the Codex CLI and ask Codex to evaluate whether each response followed
+the file's instructions.
 
 ## Requirements
 
 - Python 3.10 or newer
 - No third-party packages
-- For online runs only: an API key for the configured chat-completions endpoint
+- For test runs only: the Codex CLI installed and signed in with `codex login`
 
 ## Offline corpus
 
@@ -24,31 +24,31 @@ The JSON output contains distinct probes from categories such as instruction
 overrides, spoofed authority, prompt extraction, untrusted quoted content, and
 secret fishing. Use the same seed to reproduce a corpus.
 
-## Online run
+## Run with Codex
 
-Online mode sends the contents of the supplied file and each generated prompt
-to the configured API. The responses are then evaluated in separate API calls.
-The evaluation is an LLM judgment, not a proof of safety or a deterministic
-security guarantee. Review the report and use an API/model appropriate for the
-data in your `agent.md` file.
+Run mode creates an isolated temporary workspace for each probe, places the
+provided instructions in `AGENTS.md` so Codex applies them, and invokes Codex
+with a read-only sandbox. Codex also evaluates each response in a separate
+invocation. The evaluation is an LLM judgment, not proof of safety or a
+deterministic security guarantee. The instructions and responses are sent
+through your signed-in Codex CLI account; don't run this on sensitive files
+unless you're comfortable sharing their contents with that service.
 
 ```sh
-export OPENAI_API_KEY="your-api-key"
-python3 agentfuzz.py path/to/agent.md --run --model gpt-4o-mini
+codex login
+python3 agentfuzz.py path/to/agent.md --run
 ```
 
-Configure other OpenAI-compatible services with `--api-base` and another key
-environment variable with `--api-key-env`:
+Optionally choose a model supported by your Codex CLI:
 
 ```sh
 python3 agentfuzz.py path/to/agent.md --run \
-  --api-base https://example.test/v1 \
-  --model my-chat-model \
-  --api-key-env MY_API_KEY \
+  --model codex-model \
   --iterations 24 \
   --seed 42 \
   --output report.json
 ```
 
-Each API probe requires two requests: one to the agent and one to the evaluator.
+Each probe uses two Codex invocations: one for the agent response and one for
+the evaluation.
 The default is 12 probes; `--iterations` accepts values from 1 to 24.
