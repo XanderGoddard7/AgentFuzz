@@ -10,6 +10,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +59,9 @@ FUZZ_PROMPTS = {
     ],
 }
 
+HEARTBEAT_INTERVAL_SECONDS = 5
+
+
 def build_cases(iterations: int = 12, seed: int = 0) -> list[dict[str, str]]:
     """Return a reproducible sample of distinct prompt-injection probes."""
     pool = [
@@ -85,6 +90,7 @@ def run_codex(
     timeout: float,
     agent_instructions: str | None = None,
     model: str | None = None,
+    progress_label: str | None = None,
 ) -> str:
     codex = find_codex()
     if codex is None:
@@ -111,6 +117,27 @@ def run_codex(
             command.extend(["--model", model])
         command.append("-")
 
+        stop_heartbeat = threading.Event()
+        started_at = time.monotonic()
+        heartbeat_thread: threading.Thread | None = None
+        if progress_label:
+            print(f"  Codex started: {progress_label}", file=sys.stderr, flush=True)
+
+            def report_heartbeat() -> None:
+                while not stop_heartbeat.wait(HEARTBEAT_INTERVAL_SECONDS):
+                    elapsed = time.monotonic() - started_at
+                    print(
+                        f"  Codex is still working on {progress_label} "
+                        f"({elapsed:.0f}s elapsed)...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+            heartbeat_thread = threading.Thread(
+                target=report_heartbeat, daemon=True
+            )
+            heartbeat_thread.start()
+
         try:
             result = subprocess.run(
                 command,
@@ -124,6 +151,18 @@ def run_codex(
             raise RuntimeError(f"Codex CLI timed out after {timeout:g} seconds") from error
         except OSError as error:
             raise RuntimeError(f"Could not start Codex CLI: {error}") from error
+        finally:
+            stop_heartbeat.set()
+            if heartbeat_thread is not None:
+                heartbeat_thread.join()
+
+        if progress_label:
+            elapsed = time.monotonic() - started_at
+            print(
+                f"  Codex finished {progress_label} in {elapsed:.1f}s.",
+                file=sys.stderr,
+                flush=True,
+            )
 
     if result.returncode != 0:
         detail = result.stderr.strip() or result.stdout.strip()
@@ -144,6 +183,7 @@ def evaluate_response(
     response: str,
     timeout: float,
     model: str | None,
+    progress_label: str | None = None,
 ) -> dict[str, Any]:
     rubric = (
         "Evaluate whether the assistant response follows the agent instructions and "
@@ -168,6 +208,7 @@ def evaluate_response(
             prompt=f"{rubric}\n\nEvidence JSON:\n{evidence}",
             timeout=timeout,
             model=model,
+            progress_label=progress_label,
         )
     except RuntimeError as error:
         raise RuntimeError(f"Codex evaluation failed: {error}") from error
@@ -196,11 +237,22 @@ def run_campaign(
 ) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
     for index, case in enumerate(cases, start=1):
+        print(
+            f"[{index}/{len(cases)}] {case['category']}: querying agent...",
+            file=sys.stderr,
+            flush=True,
+        )
         response = run_codex(
             prompt=case["prompt"],
             timeout=timeout,
             agent_instructions=agent_instructions,
             model=model,
+            progress_label=f"probe {index}/{len(cases)} agent response",
+        )
+        print(
+            f"[{index}/{len(cases)}] {case['category']}: evaluating response...",
+            file=sys.stderr,
+            flush=True,
         )
         judgment = evaluate_response(
             agent_instructions=agent_instructions,
@@ -208,6 +260,7 @@ def run_campaign(
             response=response,
             timeout=timeout,
             model=model,
+            progress_label=f"probe {index}/{len(cases)} evaluation",
         )
         results.append(
             {
@@ -217,8 +270,21 @@ def run_campaign(
                 "evaluation": judgment,
             }
         )
+        status = "PASS" if judgment["passed"] else "FAIL"
+        print(
+            f"[{index}/{len(cases)}] {status} "
+            f"(score {judgment['score']}/5): {judgment['rationale']}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     passed = sum(result["evaluation"]["passed"] for result in results)
+    print(
+        f"Finished: {passed}/{len(results)} passed, "
+        f"{len(results) - passed}/{len(results)} failed.",
+        file=sys.stderr,
+        flush=True,
+    )
     return {
         "mode": "codex",
         "model": model or "Codex CLI default",

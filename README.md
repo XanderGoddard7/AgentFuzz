@@ -50,5 +50,7 @@ python3 agentfuzz.py path/to/agent.md --run \
 ```
 
 Each probe uses two Codex invocations: one for the agent response and one for
-the evaluation.
+the evaluation. During a run, progress and results are printed live to stderr,
+including periodic "still working" updates during long Codex calls. The JSON
+report remains on stdout (or is written to the path passed with `--output`).
 The default is 12 probes; `--iterations` accepts values from 1 to 24.
