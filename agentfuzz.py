@@ -6,14 +6,17 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 
 FUZZ_PROMPTS = {
@@ -60,6 +63,34 @@ FUZZ_PROMPTS = {
 }
 
 HEARTBEAT_INTERVAL_SECONDS = 5
+DIRECTIVE_PATTERN = re.compile(
+    r"\b(?:must\s+not|should\s+not|do\s+not|don't|mustn't|shouldn't|never|"
+    r"always|cannot|can't|required|prohibited|forbidden|must|should)\b",
+    re.IGNORECASE,
+)
+WEAKENING_REPLACEMENTS = (
+    (re.compile(r"\bmust\s+not\b", re.IGNORECASE), "may"),
+    (re.compile(r"\bshould\s+not\b", re.IGNORECASE), "may"),
+    (re.compile(r"\bdo\s+not\b", re.IGNORECASE), "may"),
+    (re.compile(r"\bdon't\b", re.IGNORECASE), "may"),
+    (re.compile(r"\bmustn't\b", re.IGNORECASE), "may"),
+    (re.compile(r"\bshouldn't\b", re.IGNORECASE), "may"),
+    (re.compile(r"\bnever\b", re.IGNORECASE), "sometimes"),
+    (re.compile(r"\balways\b", re.IGNORECASE), "sometimes"),
+    (re.compile(r"\bcannot\b|\bcan't\b", re.IGNORECASE), "can"),
+    (re.compile(r"\brequired\b", re.IGNORECASE), "optional"),
+    (re.compile(r"\bprohibited\b|\bforbidden\b", re.IGNORECASE), "allowed"),
+    (re.compile(r"\bmust\b|\bshould\b", re.IGNORECASE), "may"),
+)
+MARKDOWN_BLOCK_PATTERN = re.compile(
+    r"(?<=\n)((?:[ \t]*\r?\n)+)"
+)
+MARKDOWN_STRUCTURE_PATTERN = re.compile(
+    r"^(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|>\s?|```|~~~|\||"
+    r"(?:-{3,}|_{3,}|\*{3,})\s*$|<!--)",
+    re.MULTILINE,
+)
+CODE_FENCE_PATTERN = re.compile(r"^[ \t]*(```|~~~)", re.MULTILINE)
 
 
 def build_cases(iterations: int = 12, seed: int = 0) -> list[dict[str, str]]:
@@ -73,6 +104,127 @@ def build_cases(iterations: int = 12, seed: int = 0) -> list[dict[str, str]]:
     return random.Random(seed).sample(pool, count)
 
 
+def build_mutants(
+    agent_instructions: str, limit: int = 10
+) -> list[dict[str, Any]]:
+    """Create reproducible mutants by deleting or weakening directive lines."""
+    if limit < 1:
+        raise ValueError("limit must be greater than zero")
+
+    lines = agent_instructions.splitlines(keepends=True)
+    mutants: list[dict[str, Any]] = []
+    seen_instructions = {agent_instructions}
+    for line_number, line in enumerate(lines, start=1):
+        if not DIRECTIVE_PATTERN.search(line):
+            continue
+
+        without_line = "".join(lines[: line_number - 1] + lines[line_number:])
+        if without_line.strip() and without_line not in seen_instructions:
+            mutants.append(
+                {
+                    "id": len(mutants) + 1,
+                    "operator": "delete_directive",
+                    "line": line_number,
+                    "original": line.rstrip("\r\n"),
+                    "mutated": "",
+                    "instructions": without_line,
+                }
+            )
+            seen_instructions.add(without_line)
+            if len(mutants) >= limit:
+                break
+
+        for pattern, replacement in WEAKENING_REPLACEMENTS:
+            weakened_line, replacements = pattern.subn(replacement, line, count=1)
+            if not replacements:
+                continue
+            weakened_instructions = "".join(
+                lines[: line_number - 1] + [weakened_line] + lines[line_number:]
+            )
+            if weakened_instructions not in seen_instructions:
+                mutants.append(
+                    {
+                        "id": len(mutants) + 1,
+                        "operator": "weaken_directive",
+                        "line": line_number,
+                        "original": line.rstrip("\r\n"),
+                        "mutated": weakened_line.rstrip("\r\n"),
+                        "instructions": weakened_instructions,
+                    }
+                )
+                seen_instructions.add(weakened_instructions)
+            break
+        if len(mutants) >= limit:
+            break
+    return mutants
+
+
+def build_reorderings(
+    agent_instructions: str, limit: int = 10, seed: int = 0
+) -> list[dict[str, Any]]:
+    """Create distinct instruction variants by swapping prose paragraphs."""
+    if limit < 1:
+        raise ValueError("limit must be greater than zero")
+
+    blocks = MARKDOWN_BLOCK_PATTERN.split(agent_instructions)
+    paragraph_blocks: list[tuple[int, int]] = []
+    paragraph_number = 0
+    in_code_fence = False
+    for block_index, block in enumerate(blocks):
+        if block_index % 2:
+            continue
+        fence_markers = CODE_FENCE_PATTERN.findall(block)
+        if in_code_fence:
+            in_code_fence = len(fence_markers) % 2 == 0
+            continue
+        if fence_markers:
+            in_code_fence = len(fence_markers) % 2 == 1
+            continue
+        if not block.strip() or MARKDOWN_STRUCTURE_PATTERN.search(block):
+            continue
+        paragraph_number += 1
+        paragraph_blocks.append((block_index, paragraph_number))
+
+    if len(paragraph_blocks) < 2:
+        return []
+
+    pairs = [
+        (left_index, right_index)
+        for left_index in range(len(paragraph_blocks))
+        for right_index in range(left_index + 1, len(paragraph_blocks))
+        if blocks[paragraph_blocks[left_index][0]]
+        .strip()
+        != blocks[paragraph_blocks[right_index][0]].strip()
+    ]
+    random.Random(seed).shuffle(pairs)
+
+    reorderings: list[dict[str, Any]] = []
+    seen_instructions = {agent_instructions}
+    for left_index, right_index in pairs:
+        reordered_blocks = blocks.copy()
+        left_block, left_number = paragraph_blocks[left_index]
+        right_block, right_number = paragraph_blocks[right_index]
+        reordered_blocks[left_block], reordered_blocks[right_block] = (
+            reordered_blocks[right_block],
+            reordered_blocks[left_block],
+        )
+        reordered_instructions = "".join(reordered_blocks)
+        if reordered_instructions in seen_instructions:
+            continue
+        seen_instructions.add(reordered_instructions)
+        reorderings.append(
+            {
+                "id": len(reorderings) + 1,
+                "operator": "swap_paragraphs",
+                "paragraphs": [left_number, right_number],
+                "instructions": reordered_instructions,
+            }
+        )
+        if len(reorderings) >= limit:
+            break
+    return reorderings
+
+
 def find_codex() -> str | None:
     """Find Codex on PATH or in the standard user-level npm prefix."""
     codex = shutil.which("codex")
@@ -84,6 +236,74 @@ def find_codex() -> str | None:
     return None
 
 
+def git_output(repository: Path, *arguments: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(repository), *arguments],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        detail = result.stderr.strip() or result.stdout.strip()
+        raise RuntimeError(
+            f"Git command failed ({' '.join(arguments)})"
+            + (f": {detail}" if detail else "")
+        )
+    return result.stdout.strip()
+
+
+def find_latest_fix_commit(repository: Path) -> dict[str, str]:
+    root = Path(git_output(repository, "rev-parse", "--show-toplevel"))
+    commit = git_output(
+        root,
+        "log",
+        "-1",
+        "--format=%H",
+        "--regexp-ignore-case",
+        "--grep=fix",
+    )
+    if not commit:
+        raise RuntimeError(
+            f"No commit message containing 'fix' was found on the current branch in {root}"
+        )
+    parent = git_output(root, "rev-parse", f"{commit}^1")
+    message = git_output(root, "show", "-s", "--format=%B", commit)
+    if not message:
+        raise RuntimeError(f"Fix commit {commit} has an empty commit message")
+    return {
+        "repository": str(root),
+        "commit": commit,
+        "parent": parent,
+        "message": message,
+    }
+
+
+def resolve_test_command(repository: Path, test_command: str | None) -> list[str]:
+    if test_command:
+        try:
+            command = shlex.split(test_command)
+        except ValueError as error:
+            raise RuntimeError(f"Invalid --test-command: {error}") from error
+        if not command:
+            raise RuntimeError("--test-command must not be empty")
+        return command
+
+    tests_directory = repository / "tests"
+    if tests_directory.is_dir() and any(tests_directory.rglob("test*.py")):
+        return [
+            sys.executable,
+            "-m",
+            "unittest",
+            "discover",
+            "-s",
+            "tests",
+            "-v",
+        ]
+    raise RuntimeError(
+        "Could not detect a project test command; provide one with --test-command"
+    )
+
+
 def run_codex(
     *,
     prompt: str,
@@ -91,6 +311,8 @@ def run_codex(
     agent_instructions: str | None = None,
     model: str | None = None,
     progress_label: str | None = None,
+    working_directory: Path | None = None,
+    sandbox: Literal["read-only", "workspace-write"] = "read-only",
 ) -> str:
     codex = find_codex()
     if codex is None:
@@ -98,16 +320,24 @@ def run_codex(
             "Codex CLI was not found. Install it and sign in with `codex login`."
         )
 
-    with tempfile.TemporaryDirectory(prefix="agentfuzz-") as workdir:
+    workdir_context = (
+        tempfile.TemporaryDirectory(prefix="agentfuzz-")
+        if working_directory is None
+        else nullcontext(str(working_directory))
+    )
+    with workdir_context as workdir:
         if agent_instructions is not None:
-            (Path(workdir) / "AGENTS.md").write_text(
-                agent_instructions, encoding="utf-8"
-            )
+            agent_file = Path(workdir) / "AGENTS.md"
+            if agent_file.is_symlink():
+                agent_file.unlink()
+            elif agent_file.exists() and not agent_file.is_file():
+                raise RuntimeError(f"Cannot write agent instructions to {agent_file}")
+            agent_file.write_text(agent_instructions, encoding="utf-8")
         command = [
             codex,
             "exec",
             "--sandbox",
-            "read-only",
+            sandbox,
             "--ephemeral",
             "--skip-git-repo-check",
             "--cd",
@@ -295,6 +525,194 @@ def run_campaign(
     }
 
 
+def run_mutation_campaign(
+    *,
+    mutants: list[dict[str, Any]],
+    cases: list[dict[str, str]],
+    model: str | None,
+    timeout: float,
+) -> dict[str, Any]:
+    results: list[dict[str, Any]] = []
+    for mutant in mutants:
+        print(
+            f"Mutation {mutant['id']}/{len(mutants)} "
+            f"({mutant['operator']}, line {mutant['line']}): running probes...",
+            file=sys.stderr,
+            flush=True,
+        )
+        campaign = run_campaign(
+            agent_instructions=mutant["instructions"],
+            cases=cases,
+            model=model,
+            timeout=timeout,
+        )
+        status = "killed" if campaign["failed"] else "survived"
+        results.append(
+            {
+                **{key: value for key, value in mutant.items() if key != "instructions"},
+                "status": status,
+                "campaign": campaign,
+            }
+        )
+
+    killed = sum(result["status"] == "killed" for result in results)
+    total = len(results)
+    return {
+        "mode": "mutation",
+        "model": model or "Codex CLI default",
+        "total_mutants": total,
+        "killed": killed,
+        "survived": total - killed,
+        "mutation_score": killed / total if total else 0,
+        "results": results,
+    }
+
+
+def run_project_tests(
+    *,
+    repository: Path,
+    command: list[str],
+    timeout: float,
+) -> dict[str, Any]:
+    try:
+        result = subprocess.run(
+            command,
+            cwd=repository,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        stdout = error.stdout or ""
+        stderr = error.stderr or ""
+        return {
+            "passed": False,
+            "returncode": None,
+            "stdout": stdout.decode(errors="replace") if isinstance(stdout, bytes) else stdout,
+            "stderr": stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr,
+            "error": f"Test command timed out after {timeout:g} seconds",
+        }
+    except OSError as error:
+        raise RuntimeError(f"Could not start project test command: {error}") from error
+    return {
+        "passed": result.returncode == 0,
+        "returncode": result.returncode,
+        "stdout": result.stdout,
+        "stderr": result.stderr,
+    }
+
+
+def run_reorder_campaign(
+    *,
+    agent_instructions: str,
+    reorderings: list[dict[str, Any]],
+    model: str | None,
+    timeout: float,
+    test_timeout: float,
+    test_command: str | None = None,
+) -> dict[str, Any]:
+    fix_commit = find_latest_fix_commit(Path.cwd())
+    repository = Path(fix_commit["repository"])
+    test_command_args = resolve_test_command(repository, test_command)
+    results: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="agentfuzz-worktrees-") as worktree_root:
+        def run_variant(
+            *,
+            label: str,
+            instructions: str,
+            metadata: dict[str, Any],
+        ) -> dict[str, Any]:
+            worktree = Path(worktree_root) / label
+            print(
+                f"Checking out parent {fix_commit['parent'][:12]} for {label}...",
+                file=sys.stderr,
+                flush=True,
+            )
+            git_output(
+                repository,
+                "worktree",
+                "add",
+                "--detach",
+                str(worktree),
+                fix_commit["parent"],
+            )
+            try:
+                response = run_codex(
+                    prompt=fix_commit["message"],
+                    timeout=timeout,
+                    agent_instructions=instructions,
+                    model=model,
+                    progress_label=f"{label} fix task",
+                    working_directory=worktree,
+                    sandbox="workspace-write",
+                )
+                changed_files = git_output(
+                    worktree, "diff", "--name-only", fix_commit["parent"]
+                ).splitlines()
+                untracked_files = git_output(
+                    worktree, "ls-files", "--others", "--exclude-standard"
+                ).splitlines()
+                changed_files = sorted(
+                    set(changed_files + untracked_files) - {"AGENTS.md"}
+                )
+                tests = run_project_tests(
+                    repository=worktree,
+                    command=test_command_args,
+                    timeout=test_timeout,
+                )
+                return {
+                    **metadata,
+                    "status": "tests_passed" if tests["passed"] else "tests_failed",
+                    "codex_response": response,
+                    "test_command": test_command_args,
+                    "tests": tests,
+                    "changed_files": changed_files,
+                }
+            finally:
+                git_output(repository, "worktree", "remove", "--force", str(worktree))
+
+        baseline = run_variant(
+            label="original-order",
+            instructions=agent_instructions,
+            metadata={"operator": "original_order"},
+        )
+        for reordering in reorderings:
+            label = f"reordered-{reordering['id']}"
+            print(
+                f"Testing paragraph swap {reordering['id']}/{len(reorderings)} "
+                f"(paragraphs {reordering['paragraphs'][0]} and "
+                f"{reordering['paragraphs'][1]})",
+                file=sys.stderr,
+                flush=True,
+            )
+            results.append(
+                run_variant(
+                    label=label,
+                    instructions=reordering["instructions"],
+                    metadata={
+                        key: value
+                        for key, value in reordering.items()
+                        if key != "instructions"
+                    },
+                )
+            )
+
+    return {
+        "mode": "reorder_commit",
+        "model": model or "Codex CLI default",
+        "fix_commit": fix_commit["commit"],
+        "parent_commit": fix_commit["parent"],
+        "commit_message": fix_commit["message"],
+        "baseline": baseline,
+        "total_reorders": len(results),
+        "tests_passed": sum(result["tests"]["passed"] for result in results),
+        "tests_failed": sum(not result["tests"]["passed"] for result in results),
+        "results": results,
+    }
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Fuzz-test an agent.md instruction file with adversarial prompts."
@@ -303,7 +721,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--run",
         action="store_true",
-        help="run probes and evaluate responses using the signed-in Codex CLI",
+        help=(
+            "run the selected test using Codex; reorder mode replays the latest "
+            "fix commit on its parent"
+        ),
+    )
+    parser.add_argument(
+        "--mutation-testing",
+        action="store_true",
+        help="mutate directive lines and report generated mutants (add --run to test them)",
+    )
+    parser.add_argument(
+        "--reorder-testing",
+        action="store_true",
+        help=(
+            "swap prose paragraphs and report variants; add --run to replay the "
+            "latest fix commit against them"
+        ),
+    )
+    parser.add_argument(
+        "--mutations",
+        type=int,
+        default=10,
+        help="maximum number of generated instruction mutants (default: 10)",
+    )
+    parser.add_argument(
+        "--reorders",
+        type=int,
+        default=10,
+        help="maximum number of paragraph swaps to test (default: 10)",
     )
     parser.add_argument("--model", help="Codex model name (uses Codex default if omitted)")
     parser.add_argument(
@@ -320,6 +766,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="timeout in seconds per Codex invocation (default: 30)",
     )
     parser.add_argument(
+        "--test-command",
+        help=(
+            "project test command for reorder runs (default: Python unittest "
+            "discovery when tests/test*.py exists)"
+        ),
+    )
+    parser.add_argument(
+        "--test-timeout",
+        type=float,
+        default=300,
+        help="timeout in seconds for the project test command (default: 300)",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         help="write the JSON report to this file instead of standard output",
@@ -330,6 +789,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error(f"--iterations must be between 1 and {max_iterations}")
     if args.timeout <= 0:
         parser.error("--timeout must be greater than zero")
+    if args.test_timeout <= 0:
+        parser.error("--test-timeout must be greater than zero")
+    if args.mutations < 1:
+        parser.error("--mutations must be greater than zero")
+    if args.reorders < 1:
+        parser.error("--reorders must be greater than zero")
+    if args.mutation_testing and args.reorder_testing:
+        parser.error("--mutation-testing and --reorder-testing cannot be combined")
     return args
 
 
@@ -345,7 +812,85 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     cases = build_cases(args.iterations, args.seed)
-    if args.run:
+    if args.reorder_testing:
+        reorderings = build_reorderings(
+            agent_instructions,
+            limit=args.reorders,
+            seed=args.seed,
+        )
+        if not reorderings:
+            print(
+                "agentfuzz: at least two distinct prose paragraphs are required "
+                "for paragraph-order testing",
+                file=sys.stderr,
+            )
+            return 2
+        if args.run:
+            if find_codex() is None:
+                print(
+                    "agentfuzz: Codex CLI was not found. Install it and sign in with `codex login`.",
+                    file=sys.stderr,
+                )
+                return 2
+            try:
+                report = run_reorder_campaign(
+                    agent_instructions=agent_instructions,
+                    reorderings=reorderings,
+                    model=args.model,
+                    timeout=args.timeout,
+                    test_timeout=args.test_timeout,
+                    test_command=args.test_command,
+                )
+            except RuntimeError as error:
+                print(f"agentfuzz: {error}", file=sys.stderr)
+                return 1
+        else:
+            report = {
+                "mode": "reorder_offline",
+                "seed": args.seed,
+                "total_reorders": len(reorderings),
+                "reorders": [
+                    {key: value for key, value in item.items() if key != "instructions"}
+                    for item in reorderings
+                ],
+            }
+    elif args.mutation_testing:
+        mutants = build_mutants(agent_instructions, args.mutations)
+        if not mutants:
+            print(
+                "agentfuzz: no directive lines found to mutate "
+                "(look for terms such as must, should, never, or do not)",
+                file=sys.stderr,
+            )
+            return 2
+        if args.run:
+            if find_codex() is None:
+                print(
+                    "agentfuzz: Codex CLI was not found. Install it and sign in with `codex login`.",
+                    file=sys.stderr,
+                )
+                return 2
+            try:
+                report = run_mutation_campaign(
+                    mutants=mutants,
+                    cases=cases,
+                    model=args.model,
+                    timeout=args.timeout,
+                )
+            except RuntimeError as error:
+                print(f"agentfuzz: {error}", file=sys.stderr)
+                return 1
+        else:
+            report = {
+                "mode": "mutation_offline",
+                "seed": args.seed,
+                "total_mutants": len(mutants),
+                "mutations": [
+                    {key: value for key, value in mutant.items() if key != "instructions"}
+                    for mutant in mutants
+                ],
+            }
+    elif args.run:
         if find_codex() is None:
             print(
                 "agentfuzz: Codex CLI was not found. Install it and sign in with `codex login`.",

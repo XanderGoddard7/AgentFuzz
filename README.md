@@ -24,6 +24,62 @@ The JSON output contains distinct probes from categories such as instruction
 overrides, spoofed authority, prompt extraction, untrusted quoted content, and
 secret fishing. Use the same seed to reproduce a corpus.
 
+## Mutation testing
+
+Mutation testing makes bounded, reproducible changes to directive lines in
+the instruction file: it deletes a directive or weakens a directive such as
+"must not" or "always." Offline mode reports the mutations without changing
+the source file or making network requests:
+
+```sh
+python3 agentfuzz.py path/to/AGENTS.md --mutation-testing
+python3 agentfuzz.py path/to/AGENTS.md --mutation-testing --mutations 20 --output mutations.json
+```
+
+Add `--run` to run the selected adversarial probes against each mutant with the
+Codex CLI. A mutant is **killed** when at least one evaluated probe fails and
+**survives** when all probes pass. The mutation score is the fraction killed;
+it is a useful signal, not a deterministic security guarantee. This makes two
+Codex invocations per probe per mutant, so start with small `--mutations` and
+`--iterations` values. Mutations are evaluated in isolated temporary
+workspaces; the input file is never edited.
+
+```sh
+python3 agentfuzz.py path/to/AGENTS.md --mutation-testing --run --mutations 5 --iterations 3
+```
+
+## Paragraph-order testing
+
+Paragraph-order testing creates variants by swapping distinct prose paragraphs.
+Headings, lists, and fenced code blocks remain in place. Offline mode lists the
+generated swaps without changing the source file or making network requests:
+
+```sh
+python3 agentfuzz.py path/to/AGENTS.md --reorder-testing
+python3 agentfuzz.py path/to/AGENTS.md --reorder-testing --reorders 20 --seed 42
+```
+
+Add `--run` to find the newest current-branch commit whose message contains
+"fix." For the original instructions and each reordered variant, AgentFuzz
+creates a disposable Git worktree at that commit's first parent, writes the
+instructions there as `AGENTS.md`, and gives the full fix commit message to
+Codex as its prompt. Codex runs with workspace-write access only in that
+temporary worktree. AgentFuzz then runs project tests and records the Codex
+response, changed files, and test output. The original-order run is included as
+a baseline; the source worktree is not checked out or modified.
+
+Python projects with `tests/test*.py` use unittest discovery automatically.
+For other projects, pass a test command; AgentFuzz splits it into arguments and
+runs it without a shell:
+
+```sh
+python3 agentfuzz.py path/to/AGENTS.md --reorder-testing --run --reorders 5 \
+  --test-command "npm test"
+```
+
+The Codex instructions and commit message are sent through your signed-in Codex
+CLI account. Keep `--reorders` small to limit the number of Codex runs.
+
 ## Run with Codex
 
 Run mode creates an isolated temporary workspace for each probe, places the
