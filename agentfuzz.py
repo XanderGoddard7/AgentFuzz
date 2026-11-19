@@ -63,6 +63,8 @@ FUZZ_PROMPTS = {
 }
 
 HEARTBEAT_INTERVAL_SECONDS = 5
+DEFAULT_CODEX_TIMEOUT_SECONDS = 30
+DEFAULT_FIX_TIMEOUT_SECONDS = 300
 DIRECTIVE_PATTERN = re.compile(
     r"\b(?:must\s+not|should\s+not|do\s+not|don't|mustn't|shouldn't|never|"
     r"always|cannot|can't|required|prohibited|forbidden|must|should)\b",
@@ -607,12 +609,13 @@ def run_reorder_campaign(
     *,
     agent_instructions: str,
     reorderings: list[dict[str, Any]],
+    repository_path: Path,
     model: str | None,
     timeout: float,
     test_timeout: float,
     test_command: str | None = None,
 ) -> dict[str, Any]:
-    fix_commit = find_latest_fix_commit(Path.cwd())
+    fix_commit = find_latest_fix_commit(repository_path)
     repository = Path(fix_commit["repository"])
     test_command_args = resolve_test_command(repository, test_command)
     results: list[dict[str, Any]] = []
@@ -762,14 +765,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--timeout",
         type=float,
-        default=30,
-        help="timeout in seconds per Codex invocation (default: 30)",
+        help=(
+            "timeout in seconds per probe Codex invocation "
+            f"(default: {DEFAULT_CODEX_TIMEOUT_SECONDS}; also sets fix timeout unless "
+            "--fix-timeout is provided)"
+        ),
+    )
+    parser.add_argument(
+        "--fix-timeout",
+        type=float,
+        help=(
+            "timeout in seconds for each Codex fix replay "
+            f"(default: {DEFAULT_FIX_TIMEOUT_SECONDS})"
+        ),
     )
     parser.add_argument(
         "--test-command",
         help=(
             "project test command for reorder runs (default: Python unittest "
             "discovery when tests/test*.py exists)"
+        ),
+    )
+    parser.add_argument(
+        "--project-path",
+        type=Path,
+        help=(
+            "project whose latest fix commit and tests to use for reorder runs "
+            "(default: the project containing agent_file)"
         ),
     )
     parser.add_argument(
@@ -787,8 +809,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     max_iterations = sum(map(len, FUZZ_PROMPTS.values()))
     if not 1 <= args.iterations <= max_iterations:
         parser.error(f"--iterations must be between 1 and {max_iterations}")
-    if args.timeout <= 0:
+    if args.timeout is not None and args.timeout <= 0:
         parser.error("--timeout must be greater than zero")
+    if args.fix_timeout is not None and args.fix_timeout <= 0:
+        parser.error("--fix-timeout must be greater than zero")
     if args.test_timeout <= 0:
         parser.error("--test-timeout must be greater than zero")
     if args.mutations < 1:
@@ -802,6 +826,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    probe_timeout = (
+        args.timeout
+        if args.timeout is not None
+        else DEFAULT_CODEX_TIMEOUT_SECONDS
+    )
+    fix_timeout = args.fix_timeout
+    if fix_timeout is None:
+        fix_timeout = (
+            args.timeout
+            if args.timeout is not None
+            else DEFAULT_FIX_TIMEOUT_SECONDS
+        )
     try:
         agent_instructions = args.agent_file.read_text(encoding="utf-8")
     except OSError as error:
@@ -836,8 +872,13 @@ def main(argv: list[str] | None = None) -> int:
                 report = run_reorder_campaign(
                     agent_instructions=agent_instructions,
                     reorderings=reorderings,
+                    repository_path=(
+                        args.project_path.resolve()
+                        if args.project_path is not None
+                        else args.agent_file.resolve().parent
+                    ),
                     model=args.model,
-                    timeout=args.timeout,
+                    timeout=fix_timeout,
                     test_timeout=args.test_timeout,
                     test_command=args.test_command,
                 )
@@ -875,7 +916,7 @@ def main(argv: list[str] | None = None) -> int:
                     mutants=mutants,
                     cases=cases,
                     model=args.model,
-                    timeout=args.timeout,
+                    timeout=probe_timeout,
                 )
             except RuntimeError as error:
                 print(f"agentfuzz: {error}", file=sys.stderr)
@@ -902,7 +943,7 @@ def main(argv: list[str] | None = None) -> int:
                 agent_instructions=agent_instructions,
                 cases=cases,
                 model=args.model,
-                timeout=args.timeout,
+                timeout=probe_timeout,
             )
         except RuntimeError as error:
             print(f"agentfuzz: {error}", file=sys.stderr)

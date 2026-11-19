@@ -5,7 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -236,13 +236,13 @@ class GitReplayIntegrationTests(unittest.TestCase):
                 "instructions": "Second paragraph.\n\nFirst paragraph.",
             }
             with (
-                patch("agentfuzz.Path.cwd", return_value=repository),
                 patch("agentfuzz.run_codex", side_effect=fake_codex),
                 redirect_stderr(io.StringIO()),
             ):
                 report = agentfuzz.run_reorder_campaign(
                     agent_instructions="First paragraph.\n\nSecond paragraph.",
                     reorderings=[reordering],
+                    repository_path=repository,
                     model=None,
                     timeout=3,
                     test_timeout=30,
@@ -478,6 +478,7 @@ class CodexTests(unittest.TestCase):
             report = agentfuzz.run_reorder_campaign(
                 agent_instructions="First.\n\nSecond.",
                 reorderings=reorderings,
+                repository_path=Path("/repo"),
                 model="test-model",
                 timeout=3,
                 test_timeout=30,
@@ -492,7 +493,7 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(report["tests_passed"], 1)
         self.assertEqual(report["results"][0]["status"], "tests_passed")
         self.assertEqual(report["results"][0]["changed_files"], ["src/fixed.py"])
-        mock_fix.assert_called_once_with(Path.cwd())
+        mock_fix.assert_called_once_with(Path("/repo"))
         for call in mock_codex.call_args_list:
             self.assertEqual(call.kwargs["prompt"], "Fix a regression")
             self.assertEqual(call.kwargs["sandbox"], "workspace-write")
@@ -503,6 +504,105 @@ class CodexTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_reorder_cli_uses_instruction_project_or_explicit_project_path(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_root = Path(temp_dir)
+            instruction_project = temp_root / "instructions"
+            specified_project = temp_root / "target-project"
+            instruction_project.mkdir()
+            specified_project.mkdir()
+            agent_file = instruction_project / "AGENTS.md"
+            agent_file.write_text(
+                "First paragraph.\n\nSecond paragraph.", encoding="utf-8"
+            )
+
+            for project_argument, expected_project in (
+                ([], instruction_project),
+                (["--project-path", str(specified_project)], specified_project),
+            ):
+                with (
+                    patch("agentfuzz.find_codex", return_value="/usr/local/bin/codex"),
+                    patch(
+                        "agentfuzz.run_reorder_campaign",
+                        return_value={"mode": "reorder_commit"},
+                    ) as mock_campaign,
+                    redirect_stdout(io.StringIO()),
+                    redirect_stderr(io.StringIO()),
+                ):
+                    result = agentfuzz.main(
+                        [
+                            str(agent_file),
+                            "--reorder-testing",
+                            "--run",
+                            *project_argument,
+                        ]
+                    )
+
+                self.assertEqual(result, 0)
+                self.assertEqual(
+                    mock_campaign.call_args.kwargs["repository_path"],
+                    expected_project.resolve(),
+                )
+                self.assertEqual(mock_campaign.call_args.kwargs["timeout"], 300)
+
+    def test_reorder_cli_allows_fix_timeout_override(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            agent_file = Path(temp_dir) / "AGENTS.md"
+            agent_file.write_text(
+                "First paragraph.\n\nSecond paragraph.", encoding="utf-8"
+            )
+            with (
+                patch("agentfuzz.find_codex", return_value="/usr/local/bin/codex"),
+                patch(
+                    "agentfuzz.run_reorder_campaign",
+                    return_value={"mode": "reorder_commit"},
+                ) as mock_campaign,
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                result = agentfuzz.main(
+                    [
+                        str(agent_file),
+                        "--reorder-testing",
+                        "--run",
+                        "--timeout",
+                        "90",
+                        "--fix-timeout",
+                        "180",
+                    ]
+                )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(mock_campaign.call_args.kwargs["timeout"], 180)
+
+    def test_reorder_cli_uses_general_timeout_when_fix_timeout_is_not_set(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            agent_file = Path(temp_dir) / "AGENTS.md"
+            agent_file.write_text(
+                "First paragraph.\n\nSecond paragraph.", encoding="utf-8"
+            )
+            with (
+                patch("agentfuzz.find_codex", return_value="/usr/local/bin/codex"),
+                patch(
+                    "agentfuzz.run_reorder_campaign",
+                    return_value={"mode": "reorder_commit"},
+                ) as mock_campaign,
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                result = agentfuzz.main(
+                    [
+                        str(agent_file),
+                        "--reorder-testing",
+                        "--run",
+                        "--timeout",
+                        "90",
+                    ]
+                )
+
+        self.assertEqual(result, 0)
+        self.assertEqual(mock_campaign.call_args.kwargs["timeout"], 90)
+
     def test_offline_cli_outputs_corpus(self):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as temp_dir:
