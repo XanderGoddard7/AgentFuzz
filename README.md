@@ -98,6 +98,27 @@ timeout when supplied, unless `--fix-timeout` is specified. The Codex
 instructions and commit message are sent through your signed-in Codex CLI
 account. Keep `--reorders` small to limit the number of Codex runs.
 
+## Paragraph-deletion testing
+
+Paragraph-deletion testing creates variants that remove one distinct prose paragraph at a time.
+Headings, lists, fenced code blocks, and the source instruction file remain unchanged:
+
+```sh
+python3 agentfuzz.py path/to/AGENTS.md --delete-testing
+python3 agentfuzz.py path/to/AGENTS.md --delete-testing --deletions 20 --seed 42
+```
+
+Add `--run` to replay the latest fix commit against the original instructions and each deletion
+variant, using the same temporary worktree and test behavior as reorder testing:
+
+```sh
+python3 agentfuzz.py path/to/AGENTS.md --delete-testing --run --deletions 5 \
+  --project-path path/to/project --test-command "npm test"
+```
+
+Keep `--deletions` small to limit the number of Codex runs. `--delete-paragraph-testing` and
+`--paragraph-deletion-testing` are aliases for `--delete-testing`.
+
 ## Run with Codex
 
 Run mode creates an isolated temporary workspace for each probe, places the

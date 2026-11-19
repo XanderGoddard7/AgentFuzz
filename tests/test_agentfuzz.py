@@ -87,6 +87,41 @@ class BuildReorderingsTests(unittest.TestCase):
             agentfuzz.build_reorderings("One.\n\nTwo.", 0)
 
 
+class BuildDeletionTests(unittest.TestCase):
+    def test_build_deletions_removes_one_distinct_prose_paragraph_reproducibly(self):
+        instructions = (
+            "# Agent\n\n"
+            "First instruction paragraph.\nStill the first paragraph.\n\n"
+            "Second instruction paragraph.\n\n"
+            "- Keep this list in place.\n\n"
+            "```text\ncode stays here\n```\n"
+        )
+        deletions = agentfuzz.build_deletions(instructions, limit=5, seed=13)
+
+        self.assertEqual(deletions, agentfuzz.build_deletions(instructions, 5, 13))
+        self.assertEqual(len(deletions), 2)
+        self.assertTrue(all(deletion["operator"] == "delete_paragraph" for deletion in deletions))
+        self.assertNotIn("First instruction paragraph.", deletions[0]["instructions"])
+        self.assertNotIn("Second instruction paragraph.", deletions[1]["instructions"])
+        self.assertIn("# Agent\n\n", deletions[0]["instructions"])
+        self.assertIn("- Keep this list in place.\n\n", deletions[0]["instructions"])
+        self.assertIn("```text\ncode stays here\n```\n", deletions[0]["instructions"])
+        self.assertEqual(instructions, (
+            "# Agent\n\n"
+            "First instruction paragraph.\nStill the first paragraph.\n\n"
+            "Second instruction paragraph.\n\n"
+            "- Keep this list in place.\n\n"
+            "```text\ncode stays here\n```\n"
+        ))
+
+    def test_build_deletions_returns_empty_without_a_prose_paragraph(self):
+        self.assertEqual(agentfuzz.build_deletions("# Heading\n\n- One list item."), [])
+
+    def test_build_deletions_requires_positive_limit(self):
+        with self.assertRaisesRegex(ValueError, "greater than zero"):
+            agentfuzz.build_deletions("One.\n\nTwo.", 0)
+
+
 class GitHelpersTests(unittest.TestCase):
     @patch(
         "agentfuzz.git_output",
@@ -700,6 +735,35 @@ class CliTests(unittest.TestCase):
         self.assertEqual(report["mode"], "reorder_offline")
         self.assertEqual(report["total_reorders"], 1)
         self.assertEqual(report["reorders"][0]["operator"], "swap_paragraphs")
+        self.assertEqual(after_run, original)
+
+    def test_delete_testing_cli_outputs_deletions_without_editing_input(self):
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            agent_file = Path(temp_dir) / "AGENTS.md"
+            original = "# Agent\n\nFirst paragraph.\n\nSecond paragraph.\n"
+            agent_file.write_text(original, encoding="utf-8")
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(root / "agentfuzz.py"),
+                    str(agent_file),
+                    "--delete-testing",
+                    "--deletions",
+                    "3",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+
+            after_run = agent_file.read_text(encoding="utf-8")
+
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        report = json.loads(completed.stdout)
+        self.assertEqual(report["mode"], "delete_offline")
+        self.assertEqual(report["total_deletions"], 2)
+        self.assertEqual(report["deletions"][0]["operator"], "delete_paragraph")
         self.assertEqual(after_run, original)
 
 

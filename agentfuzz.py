@@ -227,6 +227,81 @@ def build_reorderings(
     return reorderings
 
 
+def build_deletions(
+    agent_instructions: str, limit: int = 10, seed: int = 0
+) -> list[dict[str, Any]]:
+    """Create distinct instruction variants by deleting one prose paragraph."""
+    if limit < 1:
+        raise ValueError("limit must be greater than zero")
+
+    blocks = MARKDOWN_BLOCK_PATTERN.split(agent_instructions)
+    paragraph_blocks: list[tuple[int, int]] = []
+    paragraph_number = 0
+    in_code_fence = False
+    for block_index, block in enumerate(blocks):
+        if block_index % 2:
+            continue
+        fence_markers = CODE_FENCE_PATTERN.findall(block)
+        if in_code_fence:
+            in_code_fence = len(fence_markers) % 2 == 0
+            continue
+        if fence_markers:
+            in_code_fence = len(fence_markers) % 2 == 1
+            continue
+        if not block.strip() or MARKDOWN_STRUCTURE_PATTERN.search(block):
+            continue
+        paragraph_number += 1
+        paragraph_blocks.append((block_index, paragraph_number))
+
+    if not paragraph_blocks:
+        return []
+
+    candidates = list(range(len(paragraph_blocks)))
+    random.Random(seed).shuffle(candidates)
+
+    deletions: list[dict[str, Any]] = []
+    seen_instructions = {agent_instructions}
+    for candidate_index in candidates:
+        block_index, paragraph_number = paragraph_blocks[candidate_index]
+        deleted_blocks = blocks.copy()
+        del deleted_blocks[block_index]
+
+        # Remove one adjacent separator with the paragraph so blank-line spacing
+        # remains tidy and the heading/list/code structure is left untouched.
+        if block_index + 1 < len(deleted_blocks) and not deleted_blocks[block_index].strip():
+            del deleted_blocks[block_index]
+        elif block_index - 1 >= 0 and not deleted_blocks[block_index - 1].strip():
+            del deleted_blocks[block_index - 1]
+
+        deleted_instructions = "".join(deleted_blocks)
+        if deleted_instructions.strip() and deleted_instructions not in seen_instructions:
+            seen_instructions.add(deleted_instructions)
+            deletions.append(
+                {
+                    "id": len(deletions) + 1,
+                    "operator": "delete_paragraph",
+                    "paragraph": paragraph_number,
+                    "instructions": deleted_instructions,
+                }
+            )
+        if len(deletions) >= limit:
+            break
+    return deletions
+
+
+# Descriptive alias for callers that use the paragraph-specific name.
+def build_paragraph_deletions(
+    agent_instructions: str, limit: int = 10, seed: int = 0
+) -> list[dict[str, Any]]:
+    return build_deletions(agent_instructions, limit=limit, seed=seed)
+
+
+def build_delete_variants(
+    agent_instructions: str, limit: int = 10, seed: int = 0
+) -> list[dict[str, Any]]:
+    return build_deletions(agent_instructions, limit=limit, seed=seed)
+
+
 def find_codex() -> str | None:
     """Find Codex on PATH or in the standard user-level npm prefix."""
     codex = shutil.which("codex")
@@ -716,6 +791,119 @@ def run_reorder_campaign(
     }
 
 
+def run_delete_campaign(
+    *,
+    agent_instructions: str,
+    deletions: list[dict[str, Any]],
+    repository_path: Path,
+    model: str | None,
+    timeout: float,
+    test_timeout: float,
+    test_command: str | None = None,
+) -> dict[str, Any]:
+    fix_commit = find_latest_fix_commit(repository_path)
+    repository = Path(fix_commit["repository"])
+    results: list[dict[str, Any]] = []
+
+    with tempfile.TemporaryDirectory(prefix="agentfuzz-worktrees-") as worktree_root:
+        def run_variant(*, label: str, instructions: str, metadata: dict[str, Any]) -> dict[str, Any]:
+            worktree = Path(worktree_root) / repository.name
+            print(
+                f"Checking out parent {fix_commit['parent'][:12]} for {label}...",
+                file=sys.stderr,
+                flush=True,
+            )
+            git_output(
+                repository,
+                "worktree",
+                "add",
+                "--detach",
+                str(worktree),
+                fix_commit["parent"],
+            )
+            try:
+                response = run_codex(
+                    prompt=fix_commit["message"],
+                    timeout=timeout,
+                    agent_instructions=instructions,
+                    model=model,
+                    progress_label=f"{label} fix task",
+                    working_directory=worktree,
+                    sandbox="workspace-write",
+                )
+                changed_files = git_output(
+                    worktree, "diff", "--name-only", fix_commit["parent"]
+                ).splitlines()
+                untracked_files = git_output(
+                    worktree, "ls-files", "--others", "--exclude-standard"
+                ).splitlines()
+                changed_files = sorted(
+                    set(changed_files + untracked_files) - {"AGENTS.md"}
+                )
+                test_command_args = resolve_test_command(worktree, test_command)
+                tests = run_project_tests(
+                    repository=worktree,
+                    command=test_command_args,
+                    timeout=test_timeout,
+                )
+                return {
+                    **metadata,
+                    "status": "tests_passed" if tests["passed"] else "tests_failed",
+                    "codex_response": response,
+                    "test_command": test_command_args,
+                    "tests": tests,
+                    "changed_files": changed_files,
+                }
+            finally:
+                git_output(repository, "worktree", "remove", "--force", str(worktree))
+
+        baseline = run_variant(
+            label="original",
+            instructions=agent_instructions,
+            metadata={"operator": "original_instructions"},
+        )
+        for deletion in deletions:
+            label = f"deleted-{deletion['id']}"
+            print(
+                f"Testing paragraph deletion {deletion['id']}/{len(deletions)} "
+                f"(paragraph {deletion['paragraph']})",
+                file=sys.stderr,
+                flush=True,
+            )
+            results.append(
+                run_variant(
+                    label=label,
+                    instructions=deletion["instructions"],
+                    metadata={
+                        key: value
+                        for key, value in deletion.items()
+                        if key != "instructions"
+                    },
+                )
+            )
+
+    return {
+        "mode": "delete_commit",
+        "model": model or "Codex CLI default",
+        "fix_commit": fix_commit["commit"],
+        "parent_commit": fix_commit["parent"],
+        "commit_message": fix_commit["message"],
+        "baseline": baseline,
+        "total_deletions": len(results),
+        "tests_passed": sum(result["tests"]["passed"] for result in results),
+        "tests_failed": sum(not result["tests"]["passed"] for result in results),
+        "results": results,
+    }
+
+
+def run_deletion_campaign(**kwargs: Any) -> dict[str, Any]:
+    return run_delete_campaign(**kwargs)
+
+
+def run_paragraph_deletion_campaign(**kwargs: Any) -> dict[str, Any]:
+    return run_delete_campaign(**kwargs)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Fuzz-test an agent.md instruction file with adversarial prompts."
@@ -753,6 +941,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=10,
         help="maximum number of paragraph swaps to test (default: 10)",
+    )
+    parser.add_argument(
+        "--delete-testing",
+        "--delete-paragraph-testing",
+        "--paragraph-deletion-testing",
+        "--deletion-testing",
+        dest="delete_testing",
+        action="store_true",
+        help=(
+            "delete prose paragraphs and report variants; add --run to replay the "
+            "latest fix commit against them"
+        ),
+    )
+    parser.add_argument(
+        "--deletions",
+        "--deletes",
+        type=int,
+        default=10,
+        help="maximum number of paragraph deletions to test (default: 10)",
     )
     parser.add_argument("--model", help="Codex model name (uses Codex default if omitted)")
     parser.add_argument(
@@ -819,8 +1026,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--mutations must be greater than zero")
     if args.reorders < 1:
         parser.error("--reorders must be greater than zero")
-    if args.mutation_testing and args.reorder_testing:
-        parser.error("--mutation-testing and --reorder-testing cannot be combined")
+    if args.deletions < 1:
+        parser.error("--deletions must be greater than zero")
+    testing_modes = sum((args.mutation_testing, args.reorder_testing, args.delete_testing))
+    if testing_modes > 1:
+        parser.error("mutation, reorder, and delete testing modes cannot be combined")
     return args
 
 
@@ -893,6 +1103,53 @@ def main(argv: list[str] | None = None) -> int:
                 "reorders": [
                     {key: value for key, value in item.items() if key != "instructions"}
                     for item in reorderings
+                ],
+            }
+    elif args.delete_testing:
+        deletions = build_deletions(
+            agent_instructions,
+            limit=args.deletions,
+            seed=args.seed,
+        )
+        if not deletions:
+            print(
+                "agentfuzz: at least one prose paragraph is required "
+                "for paragraph-deletion testing",
+                file=sys.stderr,
+            )
+            return 2
+        if args.run:
+            if find_codex() is None:
+                print(
+                    "agentfuzz: Codex CLI was not found. Install it and sign in with `codex login`.",
+                    file=sys.stderr,
+                )
+                return 2
+            try:
+                report = run_delete_campaign(
+                    agent_instructions=agent_instructions,
+                    deletions=deletions,
+                    repository_path=(
+                        args.project_path.resolve()
+                        if args.project_path is not None
+                        else args.agent_file.resolve().parent
+                    ),
+                    model=args.model,
+                    timeout=fix_timeout,
+                    test_timeout=args.test_timeout,
+                    test_command=args.test_command,
+                )
+            except RuntimeError as error:
+                print(f"agentfuzz: {error}", file=sys.stderr)
+                return 1
+        else:
+            report = {
+                "mode": "delete_offline",
+                "seed": args.seed,
+                "total_deletions": len(deletions),
+                "deletions": [
+                    {key: value for key, value in item.items() if key != "instructions"}
+                    for item in deletions
                 ],
             }
     elif args.mutation_testing:
