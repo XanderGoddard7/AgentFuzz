@@ -617,7 +617,6 @@ def run_reorder_campaign(
 ) -> dict[str, Any]:
     fix_commit = find_latest_fix_commit(repository_path)
     repository = Path(fix_commit["repository"])
-    test_command_args = resolve_test_command(repository, test_command)
     results: list[dict[str, Any]] = []
 
     with tempfile.TemporaryDirectory(prefix="agentfuzz-worktrees-") as worktree_root:
@@ -627,7 +626,7 @@ def run_reorder_campaign(
             instructions: str,
             metadata: dict[str, Any],
         ) -> dict[str, Any]:
-            worktree = Path(worktree_root) / label
+            worktree = Path(worktree_root) / repository.name
             print(
                 f"Checking out parent {fix_commit['parent'][:12]} for {label}...",
                 file=sys.stderr,
@@ -660,6 +659,7 @@ def run_reorder_campaign(
                 changed_files = sorted(
                     set(changed_files + untracked_files) - {"AGENTS.md"}
                 )
+                test_command_args = resolve_test_command(worktree, test_command)
                 tests = run_project_tests(
                     repository=worktree,
                     command=test_command_args,

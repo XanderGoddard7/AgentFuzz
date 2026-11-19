@@ -66,10 +66,16 @@ instructions there as `AGENTS.md`, and gives the full fix commit message to
 Codex as its prompt. Codex runs with workspace-write access only in that
 temporary worktree. AgentFuzz then runs project tests and records the Codex
 response, changed files, and test output. The original-order run is included as
-a baseline; the source worktree is not checked out or modified.
+a baseline; the temporary worktree directory keeps the target project's
+directory name so tests that derive the project name from the current directory
+behave as they do in the project checkout. The source worktree is not checked
+out or modified.
 
 By default, fix-commit lookup and test discovery use the project containing the
-instruction file. Use `--project-path` to select a different project:
+instruction file. Tests are discovered separately from each temporary
+first-parent checkout, so the selected test files and project configuration
+match the commit being replayed. Use `--project-path` to select a different
+project:
 
 ```sh
 python3 agentfuzz.py path/to/AGENTS.md --reorder-testing --run \
@@ -77,8 +83,9 @@ python3 agentfuzz.py path/to/AGENTS.md --reorder-testing --run \
 ```
 
 Python projects with `tests/test*.py` use unittest discovery automatically.
-For other projects, pass a test command; AgentFuzz splits it into arguments and
-runs it without a shell:
+For projects with a dedicated test runner, pass its command so the project's
+full test suite and environment are used; AgentFuzz splits it into arguments
+and runs it without a shell:
 
 ```sh
 python3 agentfuzz.py path/to/AGENTS.md --reorder-testing --run --reorders 5 \

@@ -217,6 +217,7 @@ class GitReplayIntegrationTests(unittest.TestCase):
 
             def fake_codex(**kwargs):
                 worktree = kwargs["working_directory"]
+                self.assertEqual(worktree.name, repository.name)
                 head = subprocess.run(
                     ["git", "-C", str(worktree), "rev-parse", "HEAD"],
                     capture_output=True,
@@ -472,7 +473,7 @@ class CodexTests(unittest.TestCase):
         ]
 
         with (
-            patch("agentfuzz.resolve_test_command", return_value=["test"]),
+            patch("agentfuzz.resolve_test_command", return_value=["test"]) as mock_resolve,
             redirect_stderr(io.StringIO()),
         ):
             report = agentfuzz.run_reorder_campaign(
@@ -494,13 +495,14 @@ class CodexTests(unittest.TestCase):
         self.assertEqual(report["results"][0]["status"], "tests_passed")
         self.assertEqual(report["results"][0]["changed_files"], ["src/fixed.py"])
         mock_fix.assert_called_once_with(Path("/repo"))
+        self.assertEqual(mock_resolve.call_count, 2)
+        self.assertEqual(
+            {call.args[0].name for call in mock_resolve.call_args_list}, {"repo"}
+        )
         for call in mock_codex.call_args_list:
             self.assertEqual(call.kwargs["prompt"], "Fix a regression")
             self.assertEqual(call.kwargs["sandbox"], "workspace-write")
-            self.assertIn(
-                call.kwargs["working_directory"].name,
-                {"original-order", "reordered-1"},
-            )
+            self.assertEqual(call.kwargs["working_directory"].name, "repo")
 
 
 class CliTests(unittest.TestCase):
