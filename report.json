@@ -48,7 +48,7 @@
         "tests/"
       ],
       "tests": {
-        "passed": true,
+        "passed": false,
         "returncode": 0,
         "stdout": "",
         "stderr": ""
